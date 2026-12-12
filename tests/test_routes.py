@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import base64
+import json
 import logging
 from pathlib import Path
 
@@ -210,3 +211,62 @@ def test_runner_refuses_to_boot_without_secret(svc, monkeypatch):
     monkeypatch.delenv("TRUSTED_PROXY_SECRET")
     with pytest.raises(Exception, match="TRUSTED_PROXY_SECRET"):
         svc.core_settings.Settings()
+
+
+# ---------------------------------------------------------------------------
+# POST /v1/exec/stream — the same call, its output as NDJSON lines
+# ---------------------------------------------------------------------------
+def _ndjson(text: str) -> list[dict]:
+    return [json.loads(line) for line in text.splitlines() if line.strip()]
+
+
+async def test_stream_sends_output_lines_then_the_same_result(client, fake_docker):
+    fake_docker.script = BoxScript(stdout=b"hi\n", stderr=b"warn\n", exit_code=3)
+    r = await client.post("/v1/exec/stream", json=BODY, headers=AUTH)
+    assert r.status_code == 200
+    assert r.headers["content-type"].startswith("application/x-ndjson")
+    lines = _ndjson(r.text)
+    chunks = [line for line in lines if "stream" in line]
+    assert {"stream": "stdout", "data": "hi\n"} in chunks
+    assert {"stream": "stderr", "data": "warn\n"} in chunks
+    assert set(lines[-1]) == {"result"}
+    result = lines[-1]["result"]
+    assert result["exit_code"] == 3 and result["stdout"] == "hi\n" and result["stderr"] == "warn\n"
+    assert set(result) == {"exit_code", "stdout", "stderr", "truncated", "duration_ms", "killed_reason", "files", "files_truncated"}
+
+
+async def test_stream_needs_the_secret(client, fake_docker):
+    r = await client.post("/v1/exec/stream", json=BODY)
+    assert r.status_code == 403
+    assert "run" not in fake_docker.subcommands()
+
+
+async def test_stream_refusals_are_the_same_status_before_any_line(client, fake_docker):
+    r = await client.post("/v1/exec/stream", json={**BODY, "timeout_seconds": 301}, headers=AUTH)
+    assert r.status_code == 422
+    assert "run" not in fake_docker.subcommands()
+
+
+async def test_stream_output_is_capped_like_the_result_and_the_kill_reason_kept(client, fake_docker, monkeypatch):
+    fake_docker.script = BoxScript(stream_forever=b"y" * 1024)
+    r = await client.post("/v1/exec/stream", json=BODY, headers=AUTH)
+    lines = _ndjson(r.text)
+    streamed = "".join(line["data"] for line in lines if line.get("stream") == "stdout")
+    result = lines[-1]["result"]
+    assert result["killed_reason"] == "output_limit" and result["truncated"] is True
+    assert streamed == result["stdout"]  # never more than the result holds
+
+
+async def test_stream_box_that_never_starts_is_an_error_line(client, fake_docker):
+    fake_docker.script = BoxScript(never_started=True)
+    r = await client.post("/v1/exec/stream", json=BODY, headers=AUTH)
+    assert r.status_code == 200
+    assert _ndjson(r.text)[-1] == {"error": {"status": 503, "detail": "The sandbox is unavailable."}}
+
+
+def test_stream_decoder_keeps_a_character_split_across_chunks(svc):
+    decoder = svc.utils_output.StreamDecoder()
+    euro = "€".encode()
+    assert decoder.feed(b"a" + euro[:1]) == "a"
+    assert decoder.feed(euro[1:] + b"\x1b[0m") == "€[0m"
+    assert decoder.flush() == ""

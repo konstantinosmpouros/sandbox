@@ -8,6 +8,7 @@ way any untrusted input is.
 """
 from __future__ import annotations
 
+import codecs
 import re
 
 # C0 controls except \t (0x09) and \n (0x0a), DEL, the C1 block, and the bidi
@@ -24,14 +25,17 @@ class CappedBuffer:
         self._kept = 0
         self.seen = 0
 
-    def feed(self, chunk: bytes) -> None:
-        """Keep what fits under the cap; count the rest."""
+    def feed(self, chunk: bytes) -> bytes:
+        """Keep what fits under the cap; count the rest. Returns the kept part
+        (what a live stream may show: never more than the final result holds)."""
         self.seen += len(chunk)
         room = self._cap - self._kept
-        if room > 0:
-            piece = chunk[:room]
-            self._chunks.append(piece)
-            self._kept += len(piece)
+        if room <= 0:
+            return b""
+        piece = chunk[:room]
+        self._chunks.append(piece)
+        self._kept += len(piece)
+        return piece
 
     @property
     def truncated(self) -> bool:
@@ -39,6 +43,26 @@ class CappedBuffer:
 
     def data(self) -> bytes:
         return b"".join(self._chunks)
+
+
+class StreamDecoder:
+    """``sanitize_output`` for a stream read in arbitrary chunks.
+
+    A chunk can end inside a multi-byte UTF-8 character; the incremental
+    decoder holds those bytes for the next chunk instead of turning them into
+    U+FFFD, so the live text reads the same as the final one.
+    """
+
+    def __init__(self) -> None:
+        self._decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+
+    def feed(self, raw: bytes) -> str:
+        """The safe text of ``raw`` (plus what an earlier chunk left pending)."""
+        return _UNSAFE_CHARS.sub("", self._decoder.decode(raw))
+
+    def flush(self) -> str:
+        """Whatever is still pending at the end of the stream."""
+        return _UNSAFE_CHARS.sub("", self._decoder.decode(b"", final=True))
 
 
 def sanitize_output(raw: bytes) -> str:

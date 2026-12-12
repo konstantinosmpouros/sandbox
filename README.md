@@ -1,6 +1,6 @@
 # sandbox
 
-The sandbox runner for mAgenticX: it runs an agent's `execute` call — one untrusted shell command — in a throwaway **gVisor** box with no network, a read-only root, a non-root user and hard limits, and returns its output and the files it wrote.
+The sandbox runner for mAgenticX: it runs an agent's `execute` call — one untrusted shell command — in a throwaway **gVisor** box with no network, a read-only root, a non-root user and hard limits, and returns its output and the files it wrote — all at the end (`POST /v1/exec`), or its output live as NDJSON lines and then the same result (`POST /v1/exec/stream`).
 
 | Folder | What |
 | --- | --- |

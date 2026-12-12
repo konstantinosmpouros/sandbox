@@ -19,12 +19,13 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import Callable
 
 from core.settings import settings
 from schema import ExecRequest, ExecResponse
 from utils.audit import audit_exec
 from utils.health import health_monitor
-from utils.runner import DaemonUnavailable, run_command
+from utils.runner import DaemonUnavailable, OutputCallback, run_command
 from utils.workspace import (
     InputTooLarge,
     InvalidFiles,
@@ -54,8 +55,19 @@ async def _acquire_slot() -> None:
         raise RunnerBusy() from exc
 
 
-async def execute(request: ExecRequest) -> ExecResponse:
-    """Run one request end to end; raises one of the typed errors above on refusal."""
+async def execute(
+    request: ExecRequest,
+    *,
+    on_output: OutputCallback | None = None,
+    on_admitted: Callable[[], None] | None = None,
+) -> ExecResponse:
+    """Run one request end to end; raises one of the typed errors above on refusal.
+
+    For the streaming endpoint: ``on_admitted`` is called once the call passed
+    every refusal (a slot is held and its files are placed) — after it only
+    ``DaemonUnavailable`` can still end the call without a result — and
+    ``on_output`` gets the box's output as it is written.
+    """
     cfg = settings.sandbox
     audit = {
         "user_id": request.user_id,
@@ -90,8 +102,15 @@ async def execute(request: ExecRequest) -> ExecResponse:
         except InvalidFiles:
             audit_exec(outcome="refused", refusal="InvalidFiles", level=logging.WARNING, **audit)
             raise
+        if on_admitted is not None:
+            on_admitted()
         outcome = await run_command(
-            cfg, workspace=ws, workdir=request.workdir, command=request.command, timeout_seconds=timeout
+            cfg,
+            workspace=ws,
+            workdir=request.workdir,
+            command=request.command,
+            timeout_seconds=timeout,
+            on_output=on_output,
         )
         collected = await asyncio.to_thread(
             collect_outputs, ws, max_file=cfg.max_output_file_bytes, max_total=cfg.max_output_total_bytes

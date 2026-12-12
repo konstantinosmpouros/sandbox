@@ -139,14 +139,27 @@ async def inspect_state(cfg: SandboxSettings, name: str) -> dict[str, Any] | Non
     return state if isinstance(state, dict) else None
 
 
-async def _drain(stream: asyncio.StreamReader | None, buf: CappedBuffer, on_chunk: Callable[[], None]) -> None:
+#: Called with ``("stdout" | "stderr", bytes)`` for each piece a stream keeps.
+OutputCallback = Callable[[str, bytes], None]
+
+
+async def _drain(
+    stream: asyncio.StreamReader | None,
+    buf: CappedBuffer,
+    on_chunk: Callable[[], None],
+    on_output: OutputCallback | None = None,
+    stream_name: str = "stdout",
+) -> None:
     if stream is None:
         return
     while True:
         chunk = await stream.read(_READ_CHUNK)
         if not chunk:
             return
-        buf.feed(chunk)
+        kept = buf.feed(chunk)
+        if on_output is not None and kept:
+            # Only the capped part: a live stream never shows more than the result.
+            on_output(stream_name, kept)
         on_chunk()
 
 
@@ -181,9 +194,19 @@ def _start_failed(state: dict[str, Any] | None) -> bool:
 
 
 async def run_command(
-    cfg: SandboxSettings, *, workspace: Workspace, workdir: str, command: str, timeout_seconds: int
+    cfg: SandboxSettings,
+    *,
+    workspace: Workspace,
+    workdir: str,
+    command: str,
+    timeout_seconds: int,
+    on_output: OutputCallback | None = None,
 ) -> ExecOutcome:
-    """Run ``command`` in a fresh box and return the contract response."""
+    """Run ``command`` in a fresh box and return the contract response.
+
+    ``on_output`` (the streaming endpoint) gets each piece of stdout / stderr
+    as the box writes it, within the same caps as the final streams.
+    """
     name = new_container_name()
     started = time.monotonic()
 
@@ -224,7 +247,10 @@ async def run_command(
             env=docker_env(cfg),
         )
         drains = asyncio.ensure_future(
-            asyncio.gather(_drain(proc.stdout, stdout_buf, on_chunk), _drain(proc.stderr, stderr_buf, on_chunk))
+            asyncio.gather(
+                _drain(proc.stdout, stdout_buf, on_chunk, on_output, "stdout"),
+                _drain(proc.stderr, stderr_buf, on_chunk, on_output, "stderr"),
+            )
         )
         waiter = asyncio.ensure_future(proc.wait())
         killer = asyncio.ensure_future(kill_event.wait())
